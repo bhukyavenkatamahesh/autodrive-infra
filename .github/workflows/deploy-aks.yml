@@ -1,0 +1,82 @@
+name: Deploy to AKS
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Image tag to deploy. Defaults to the commit SHA.
+        required: false
+        type: string
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  RESOURCE_GROUP: ${{ vars.RESOURCE_GROUP }}
+  AKS_CLUSTER: ${{ vars.AKS_CLUSTER }}
+  KEY_VAULT: ${{ vars.KEY_VAULT }}
+  ACR_NAME: ${{ vars.ACR_NAME }}
+
+jobs:
+  deploy:
+    name: Deploy with Helm
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Fetch AKS credentials
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ env.RESOURCE_GROUP }}
+          cluster-name: ${{ env.AKS_CLUSTER }}
+
+      - name: Pull secrets from Key Vault
+        id: kv
+        run: |
+          DB_URL=$(az keyvault secret show --vault-name "$KEY_VAULT" --name postgres-url --query value -o tsv)
+          JWT_SECRET=$(az keyvault secret show --vault-name "$KEY_VAULT" --name jwt-secret --query value -o tsv)
+          echo "::add-mask::$DB_URL"
+          echo "::add-mask::$JWT_SECRET"
+          echo "db_url=$DB_URL" >> "$GITHUB_OUTPUT"
+          echo "jwt_secret=$JWT_SECRET" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.15.0
+
+      - name: Helm upgrade
+        run: |
+          TAG="${{ github.event.inputs.image_tag }}"
+          TAG="${TAG:-${GITHUB_SHA}}"
+          helm upgrade --install autodrive helm/autodrive \
+            --namespace autodrive --create-namespace \
+            --set image.registry="${ACR_NAME}.azurecr.io" \
+            --set auth.image.tag="${TAG}" \
+            --set cars.image.tag="${TAG}" \
+            --set frontend.image.tag="${TAG}" \
+            --set-string secrets.databaseUrl="${{ steps.kv.outputs.db_url }}" \
+            --set-string secrets.jwtSecret="${{ steps.kv.outputs.jwt_secret }}" \
+            --set-string secrets.frontendUrl="${{ vars.FRONTEND_PUBLIC_URL }}" \
+            --set-string secrets.oauthBaseUrl="${{ vars.AUTH_PUBLIC_URL }}" \
+            --set-string secrets.googleClientId="${{ secrets.GOOGLE_CLIENT_ID }}" \
+            --set-string secrets.googleClientSecret="${{ secrets.GOOGLE_CLIENT_SECRET }}" \
+            --set-string secrets.githubClientId="${{ secrets.GITHUB_CLIENT_ID }}" \
+            --set-string secrets.githubClientSecret="${{ secrets.GITHUB_CLIENT_SECRET }}" \
+            --wait --timeout 8m
+
+      - name: Show rollout status
+        run: |
+          kubectl -n autodrive rollout status deploy -l app.kubernetes.io/name=autodrive
+          kubectl -n autodrive get pods,svc,ingress,hpa
